@@ -740,7 +740,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 // budget so normal pipelines keep the full budget.
             }
             BudgetedWait::Wait(budget) => {
-                wait_budgeted(p, frame, budget);
+                // One on disk only has to be loaded, and is waited for a
+                // little longer, once: left out, an object that changes to
+                // it (another level of detail) blinks out for a frame or more.
+                let first = p.asked.load(Ordering::Relaxed) == frame;
+                match cached_wait(p.warmed.load(Ordering::Relaxed), first, budget, cached_wait_budget()) {
+                    Some(window) => wait_cached(p, frame, window),
+                    None => wait_budgeted(p, frame, budget),
+                }
                 if p.made.get().is_none() && crate::viking_drop::over(Arc::as_ptr(p) as usize) {
                     // This pipeline has exhausted its compile grace window;
                     // the next ask waits in full so an unknown one-time draw
@@ -835,6 +842,35 @@ fn pipeline_wait_budget() -> Option<Duration> {
         }
         budget
     })
+}
+
+/// How long a frame waits for graphics pipelines whose blob is on disk, when
+/// `LARP_PIPELINE_CACHED_WAIT_MS` is unset.
+const CACHED_WAIT_MS: u64 = 8;
+
+fn parse_cached_wait(raw: Option<&str>) -> Option<Duration> {
+    let ms = raw.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(CACHED_WAIT_MS);
+    (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+/// `LARP_PIPELINE_CACHED_WAIT_MS=<ms>` (default 8, `0` off).
+fn cached_wait_budget() -> Option<Duration> {
+    static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let budget = parse_cached_wait(std::env::var("LARP_PIPELINE_CACHED_WAIT_MS").ok().as_deref());
+        tracing::info!(
+            budget_ms = budget.map_or(0, |d| d.as_millis() as u64),
+            "pipelines: a frame waits this long for graphics pipelines on disk (LARP_PIPELINE_CACHED_WAIT_MS)"
+        );
+        budget
+    })
+}
+
+/// The wait for a pipeline that is on disk (`warmed`), in place of the
+/// frame's `budget` where that is shorter: only in the frame that first asks
+/// for it, so one the host refuses and compiles anew holds one frame.
+fn cached_wait(warmed: bool, first_frame: bool, budget: Duration, cached: Option<Duration>) -> Option<Duration> {
+    cached.filter(|&cached| warmed && first_frame && cached > budget)
 }
 
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
@@ -2045,6 +2081,41 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     run_with_frame_budget(&SPENT, budget, frame, |left| {
         until_made(p, left);
     });
+}
+
+/// The newest frame that waited for a pipeline on disk, and until when its
+/// threads may.
+type FrameWindow = Option<(u64, Instant)>;
+
+/// What is left at `now` of `frame`'s window, which begins with its first
+/// wait. All its threads wait side by side in the one window (the workers
+/// load side by side too), so the frame is held for `budget` at most. A
+/// thread still recording an older frame gets nothing.
+fn window_left(window: &mut FrameWindow, frame: u64, now: Instant, budget: Duration) -> Duration {
+    match *window {
+        Some((newest, _)) if frame < newest => Duration::ZERO,
+        Some((newest, until)) if frame == newest => until.saturating_duration_since(now),
+        _ => {
+            *window = Some((frame, now + budget));
+            budget
+        }
+    }
+}
+
+/// Waits in the frame's window for a worker to load `p` from its blob.
+fn wait_cached(p: &Pending, frame: u64, budget: Duration) {
+    let _zone = larp_tracy::zone!("pipeline: wait for one on disk");
+    static WINDOW: Mutex<FrameWindow> = Mutex::new(None);
+    let started = Instant::now();
+    let left = window_left(&mut WINDOW.lock().unwrap_or_else(|e| e.into_inner()), frame, started, budget);
+    if left.is_zero() {
+        return;
+    }
+    until_made(p, left);
+    let waited = started.elapsed().as_micros() as u64;
+    BLOCKED_US.fetch_add(waited, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::PipelineWaitUs, waited);
 }
 
 /// Where a pipeline stands with the makers.
@@ -5429,6 +5500,32 @@ mod tests {
         });
         assert_eq!(ran, 3);
         assert_eq!(spent.lock().unwrap().0, Some(12));
+    }
+
+    #[test]
+    fn only_a_pipeline_on_disk_waits_longer_and_only_in_its_first_frame() {
+        let ms = Duration::from_millis;
+        assert_eq!(parse_cached_wait(None), Some(ms(8)));
+        assert_eq!(parse_cached_wait(Some("junk")), Some(ms(8)));
+        assert_eq!(parse_cached_wait(Some(" 3 ")), Some(ms(3)));
+        assert_eq!(parse_cached_wait(Some("0")), None);
+        assert_eq!(cached_wait(true, true, ms(1), Some(ms(8))), Some(ms(8)));
+        assert_eq!(cached_wait(false, true, ms(1), Some(ms(8))), None, "it has to be compiled");
+        assert_eq!(cached_wait(true, false, ms(1), Some(ms(8))), None, "a later frame");
+        assert_eq!(cached_wait(true, true, ms(16), Some(ms(8))), None, "the player's own wait is longer");
+        assert_eq!(cached_wait(true, true, ms(1), None), None, "switched off");
+    }
+
+    #[test]
+    fn a_frames_threads_share_one_window_for_pipelines_on_disk() {
+        let (ms, t0) = (Duration::from_millis, Instant::now());
+        let mut window = None;
+        assert_eq!(window_left(&mut window, 11, t0, ms(8)), ms(8));
+        assert_eq!(window_left(&mut window, 11, t0, ms(8)), ms(8), "a second thread waits beside the first");
+        assert_eq!(window_left(&mut window, 11, t0 + ms(5), ms(8)), ms(3));
+        assert_eq!(window_left(&mut window, 11, t0 + ms(9), ms(8)), Duration::ZERO);
+        assert_eq!(window_left(&mut window, 12, t0 + ms(16), ms(8)), ms(8));
+        assert_eq!(window_left(&mut window, 11, t0 + ms(16), ms(8)), Duration::ZERO, "an older frame");
     }
 
     #[test]
