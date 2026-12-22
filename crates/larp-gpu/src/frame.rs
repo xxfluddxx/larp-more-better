@@ -266,6 +266,8 @@ struct PacerState {
     smooth_last: Option<Instant>,
     /// Current EMA-smoothed frame interval in microseconds for `PacingMode::Smooth`.
     smooth_target_us: f64,
+    /// Frames since `PacingMode::Smooth` last saw one far over its target.
+    smooth_since_spike: u32,
     generation: u64,
 }
 
@@ -278,6 +280,7 @@ impl PacerState {
         self.static_deadline = None;
         self.smooth_last = None;
         self.smooth_target_us = 0.0;
+        self.smooth_since_spike = 0;
     }
 
     fn follow(&mut self, generation: u64) {
@@ -288,6 +291,9 @@ impl PacerState {
     }
 
     /// Computes wait duration for `PacingMode::Static` at timestamp `now`.
+    /// A frame late by no more than a quarter of the interval keeps the phase:
+    /// re-anchored each time, frames that hover around the interval lose every
+    /// lateness for good and the rate sinks below the one asked for.
     fn pace_static(&mut self, now: Instant, cap: Duration, explicit: Option<Duration>) -> Duration {
         let interval = pacer_floor(cap, explicit);
         match self.static_deadline {
@@ -300,8 +306,11 @@ impl PacerState {
                     let wait = deadline - now;
                     self.static_deadline = Some(deadline + interval);
                     wait
+                } else if now - deadline <= interval / 4 {
+                    self.static_deadline = Some(deadline + interval);
+                    Duration::ZERO
                 } else {
-                    // Re-anchor on late frames so a hitch never causes catch-up bursts.
+                    // Re-anchor on later frames so a hitch never causes catch-up bursts.
                     self.static_deadline = Some(now + interval);
                     Duration::ZERO
                 }
@@ -313,12 +322,17 @@ impl PacerState {
     /// Tracks real frame times with asymmetric EMA (faster rise on heavy frames,
     /// gentler decay on lighter frames) and bounded per-frame slew, rejecting
     /// >250 ms loading hitches and always honoring active frame & focus caps.
+    /// A lone spike (over 1.5x the target, none in the 8 frames before it) is
+    /// one late frame, not a slower scene: it leaves the target as it was, so
+    /// the frames after it are not held back too. A second one soon after counts.
     fn pace_smooth(&mut self, now: Instant, cap: Duration, explicit: Option<Duration>) -> Duration {
         const HITCH: Duration = Duration::from_millis(250);
         const ALPHA_UP: f64 = 0.25;
         const ALPHA_DOWN: f64 = 0.08;
         const MAX_UP_US: f64 = 2_000.0;
         const MAX_DOWN_US: f64 = 500.0;
+        const SPIKE: f64 = 1.5;
+        const SPIKE_APART: u32 = 8;
 
         let min_f = pacer_floor(cap, explicit).as_nanos() as f64 / 1_000.0;
         let max_f = 100_000f64.max(min_f);
@@ -342,6 +356,16 @@ impl PacerState {
             self.smooth_target_us = min_f;
         }
         let sample = work_us.clamp(min_f, max_f);
+        if sample > self.smooth_target_us * SPIKE {
+            let lone = self.smooth_since_spike >= SPIKE_APART;
+            self.smooth_since_spike = 0;
+            if lone {
+                self.smooth_last = Some(now);
+                return Duration::ZERO;
+            }
+        } else {
+            self.smooth_since_spike = self.smooth_since_spike.saturating_add(1);
+        }
         let delta = if sample > self.smooth_target_us {
             ((sample - self.smooth_target_us) * ALPHA_UP).min(MAX_UP_US)
         } else {
@@ -392,6 +416,7 @@ static PACER: Mutex<PacerState> = Mutex::new(PacerState {
     static_deadline: None,
     smooth_last: None,
     smooth_target_us: 0.0,
+    smooth_since_spike: 0,
     generation: 0,
 });
 
@@ -1234,6 +1259,55 @@ pub(crate) mod tests {
         }
         assert!(pacer.smooth_target_us >= 16_667.0 - 0.5);
         assert!(pacer.smooth_target_us <= 16_667.0 + 500.0);
+    }
+
+    /// Runs `pace` over frames of the given work times; the released intervals.
+    fn paced_intervals(work_us: impl IntoIterator<Item = u64>, mut pace: impl FnMut(Instant) -> Duration) -> Vec<Duration> {
+        let mut now = Instant::now();
+        let mut released = now + pace(now);
+        let mut out = Vec::new();
+        for us in work_us {
+            now = released + Duration::from_micros(us);
+            now += pace(now);
+            out.push(now - released);
+            released = now;
+        }
+        out
+    }
+
+    #[test]
+    fn static_pacer_holds_its_rate_when_frames_hover_around_the_interval() {
+        let cap = Duration::from_millis(1);
+        let sixty = Some(Duration::from_micros(16_667));
+        let mut pacer = PacerState::default();
+        let work = (0..600).map(|i| if i % 2 == 0 { 13_000 } else { 19_000 });
+        let intervals = paced_intervals(work, |now| pacer.pace_static(now, cap, sixty));
+        let mean = intervals.iter().sum::<Duration>() / intervals.len() as u32;
+        assert!(mean <= Duration::from_micros(16_680), "mean {mean:?}");
+
+        // Beyond a quarter of the interval the phase starts anew: no burst of short frames.
+        let mut pacer = PacerState::default();
+        let intervals = paced_intervals([10_000, 40_000, 5_000, 5_000], |now| pacer.pace_static(now, cap, sixty));
+        assert_eq!(intervals[2..], [Duration::from_micros(16_667); 2]);
+    }
+
+    #[test]
+    fn smooth_pacer_does_not_slow_the_frames_after_a_lone_spike_but_follows_a_slower_scene() {
+        let cap_60 = Duration::from_micros(16_667);
+        let mut pacer = PacerState::default();
+        let work = (0..300).map(|i| if i % 30 == 29 { 60_000 } else { 12_000 });
+        let intervals = paced_intervals(work, |now| pacer.pace_smooth(now, cap_60, None));
+        for (i, interval) in intervals.iter().enumerate() {
+            let want = if i % 30 == 29 { Duration::from_millis(60) } else { cap_60 };
+            assert_eq!(*interval, want, "frame {i}");
+        }
+
+        let mut now = pacer.smooth_last.unwrap();
+        for _ in 0..40 {
+            now += Duration::from_millis(30);
+            now += pacer.pace_smooth(now, cap_60, None);
+        }
+        assert!(pacer.smooth_target_us > 29_000.0, "target {}", pacer.smooth_target_us);
     }
 
     #[test]
